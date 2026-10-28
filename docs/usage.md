@@ -166,7 +166,11 @@ ACTION_SET="MyWorkflow"
 
 ## 批量处理
 
-在 Lightroom 中选中多张照片后导出，LR 会逐张导出 JPEG 并为每张调用一次脚本。Photoshop 依次处理每张照片，全程无需手动干预。macOS 每张处理完成后弹出通知，Windows 在日志中记录。
+在 Lightroom 中选中多张照片后导出，LR 会逐张导出 JPEG 并为每张调用一次脚本。**LR 为每张照片并发启动一个脚本实例**，脚本内部通过文件锁（`/tmp/lreas.lock`，mkdir 原子锁）将其串行化，Photoshop 依次处理每张照片，全程无需手动干预。macOS 每张处理完成后弹出通知，Windows 在日志中记录。
+
+批量排队的等待上限为 `LOCK_TIMEOUT`（默认 3600 秒），需大于队列中前序照片的总处理时长。若某次异常退出留下死锁（持有者进程已消失），后续实例会在数秒内检测到陈旧锁并自动清除，不会卡死批次。
+
+处理失败时（如 Photoshop 调用出错、输出未生成），**原始导出文件会被保留**，便于手动重试；只有确认输出文件生成后才会删除原始 JPEG。
 
 ## 输出说明
 
@@ -181,8 +185,10 @@ ACTION_SET="MyWorkflow"
 
 | 平台 | 路径 |
 | --- | --- |
-| macOS | `~/Desktop/lreas.log` |
+| macOS | 优先 `~/Desktop/lreas.log`，不可写时降级到 `~/Library/Logs/lreas.log` |
 | Windows | `%USERPROFILE%\Desktop\lreas.log`（即 `C:\Users\用户名\Desktop\lreas.log`） |
+
+macOS 版每条记录带进程 PID，批量导出时可区分各张照片的处理实例。
 
 每条记录包含时间戳和操作状态，可用于排错。示例：
 

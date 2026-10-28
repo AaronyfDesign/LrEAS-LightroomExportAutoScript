@@ -10,7 +10,15 @@
 #   1. LR 导出 JPEG 后，将文件路径作为 $1 传给本脚本
 #   2. 脚本通过 AppleScript 调 Photoshop 执行 JSX
 #   3. JSX 在 PS 中：打开 JPEG → 回放 Action → 另存为 JPEG
-#   4. 脚本删除原始 JPEG 和临时 PSD（如有）
+#   4. 仅在确认输出文件生成后，才删除原始 JPEG 和临时 PSD
+#
+# 批量导出串行化：
+#   LR 会为每张导出照片并发启动一个本脚本实例。
+#   通过 mkdir 原子锁保证同一时刻只有一个实例操作 Photoshop，
+#   其余实例在锁上排队（上限 LOCK_TIMEOUT 秒）。
+#   锁内写入持有者 PID；若持有者进程已死亡且锁龄超过
+#   STALE_GRACE 秒，或锁龄超过 STALE_SECONDS，判定为陈旧锁，
+#   立即强制清除，不会让整个批次卡死。
 #
 # 滤镜调用方式：
 #   通过 app.doAction(ACTION_NAME, ACTION_SET) 回放预录的 PS Action
@@ -36,16 +44,36 @@ PS_VERSION="2025"
 # 输出 JPEG 质量 (1-12, 12 = 最高)
 JPEG_QUALITY=12
 
-# 文件锁超时（秒）：批量导出时多张照片排队等待的最长时间
-LOCK_TIMEOUT=300
+# 锁排队上限（秒）：批量导出时单张等待的最长时间。
+# 必须大于"队列中前序照片总处理时长"，宁大勿小。
+LOCK_TIMEOUT=3600
+
+# 陈旧锁判定：持有者 PID 已死且锁龄超过此秒数 → 强制清除
+STALE_GRACE=15
+# 陈旧锁兜底：无论持有者是否存活，锁龄超过此秒数 → 强制清除
+STALE_SECONDS=1800
+
+# AppleScript 调用 Photoshop 失败时的重试次数（应对 PS 启动竞态）
+PS_RETRIES=3
 # ================================================
 
 INPUT_FILE="$1"
-LOGFILE="$HOME/Desktop/lreas.log"
 LOCK_DIR="/tmp/lreas.lock"
+LOCK_PID_FILE="$LOCK_DIR/pid"
+
+# --- 日志：优先 ~/Desktop，失败则降级到 ~/Library/Logs ---
+LOG_PRIMARY="$HOME/Desktop/lreas.log"
+LOG_FALLBACK="$HOME/Library/Logs/lreas.log"
+
+if (echo "=== LrEAS session start ===" >> "$LOG_PRIMARY") 2>/dev/null; then
+    LOGFILE="$LOG_PRIMARY"
+else
+    mkdir -p "$HOME/Library/Logs" 2>/dev/null
+    LOGFILE="$LOG_FALLBACK"
+fi
 
 log() {
-    echo "$(date '+%Y-%m-%d %H:%M:%S') | $1" >> "$LOGFILE"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') | [$$] $1" >> "$LOGFILE" 2>/dev/null
 }
 
 notify() {
@@ -68,30 +96,56 @@ if [ ! -f "$INPUT_FILE" ]; then
 fi
 
 # --- 文件锁：确保批量导出时串行操作 Photoshop ---
-# 用 mkdir 的原子性实现排他锁
-# trap 确保脚本以任何方式退出时都释放锁
-trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+# 释放函数：仅当锁仍归属本进程时才删除，避免误删他人锁
+lock_release() {
+    if [ -f "$LOCK_PID_FILE" ] && [ "$(cat "$LOCK_PID_FILE" 2>/dev/null)" = "$$" ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null
+    fi
+}
+trap 'lock_release' EXIT
+
+# 进程存活检测
+pid_alive() {
+    kill -0 "$1" 2>/dev/null
+}
+
+# 陈旧锁检测：返回 0 表示锁已陈旧可清除
+lock_is_stale() {
+    [ -d "$LOCK_DIR" ] || return 1
+    NOW=$(date +%s)
+    LOCK_AGE_TIME=$(stat -f%m "$LOCK_DIR" 2>/dev/null || echo "$NOW")
+    AGE=$((NOW - LOCK_AGE_TIME))
+    # 兜底：锁龄超上限，无论持有者死活都清除
+    if [ $AGE -ge $STALE_SECONDS ]; then
+        return 0
+    fi
+    # PID 已死且已过宽限期 → 崩溃残留，清除
+    if [ -f "$LOCK_PID_FILE" ]; then
+        HOLDER=$(cat "$LOCK_PID_FILE" 2>/dev/null)
+        if [ -n "$HOLDER" ] && ! pid_alive "$HOLDER" && [ $AGE -ge $STALE_GRACE ]; then
+            return 0
+        fi
+    fi
+    return 1
+}
 
 WAITED=0
 while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-    sleep 1
-    WAITED=$((WAITED + 1))
+    # 先检查陈旧锁（不必先等满超时）
+    if lock_is_stale; then
+        log "WARNING: Stale lock detected (holder dead or age limit), force removing"
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        continue
+    fi
     if [ $WAITED -ge $LOCK_TIMEOUT ]; then
-        # 超时自动清理：前一个进程可能异常崩溃未释放锁
-        LOCK_AGE=$(stat -f%m "$LOCK_DIR" 2>/dev/null || echo 0)
-        NOW=$(date +%s)
-        AGE=$((NOW - LOCK_AGE))
-        if [ $AGE -ge $LOCK_TIMEOUT ]; then
-            log "WARNING: Lock stale (${AGE}s old), force removing"
-            rmdir "$LOCK_DIR" 2>/dev/null
-            WAITED=0
-            continue
-        fi
-        log "ERROR: Lock timeout after ${LOCK_TIMEOUT}s"
+        log "ERROR: Lock queue timeout after ${LOCK_TIMEOUT}s (holder alive?), giving up"
         notify "Error: Batch queue timeout"
         exit 1
     fi
+    sleep 1
+    WAITED=$((WAITED + 1))
 done
+echo "$$" > "$LOCK_PID_FILE" 2>/dev/null
 log "Lock acquired (waited ${WAITED}s)"
 
 BASENAME=$(basename "$INPUT_FILE")
@@ -155,6 +209,8 @@ cat > "$JSX_FILE" << JSXEND
     // --- Step 6: 关闭文档 ---
     doc.close(SaveOptions.DONOTSAVECHANGES);
 
+    // 恢复对话框设置：锁已保证串行，此处恢复不影响后续照片，
+    // 且避免批处理后用户手动使用 PS 时对话框被静默
     app.displayDialogs = DialogModes.ALL;
     $.writeln("LrEAS: Done");
 })();
@@ -163,35 +219,47 @@ JSXEND
 log "JSX script created (action=$ACTION_SET/$ACTION_NAME)"
 
 # 创建 AppleScript 启动文件
+# with timeout 包裹 do javascript：大文件处理不受 Apple Event 默认 2 分钟超时限制
 ASCPT_FILE="/tmp/lreas_launch_$$.scpt"
 python3 -c "
-scpt = 'tell application \"Adobe Photoshop $PS_VERSION\"\n'
-scpt += '  activate\n'
-scpt += '  set jsCode to (read POSIX file \"$JSX_FILE\" as \u00abclass utf8\u00bb)\n'
-scpt += '  do javascript jsCode\n'
-scpt += 'end tell\n'
+scpt = 'with timeout of 1800 seconds\n'
+scpt += '  tell application \"Adobe Photoshop $PS_VERSION\"\n'
+scpt += '    activate\n'
+scpt += '    set jsCode to (read POSIX file \"$JSX_FILE\" as \u00abclass utf8\u00bb)\n'
+scpt += '    do javascript jsCode\n'
+scpt += '  end tell\n'
+scpt += 'end timeout\n'
 with open('$ASCPT_FILE', 'w') as f:
     f.write(scpt)
 "
 
 log "Launching Photoshop (PS $PS_VERSION)..."
-osascript "$ASCPT_FILE" 2>> "$LOGFILE"
-PS_RESULT=$?
-log "Photoshop exit code: $PS_RESULT"
+PS_RESULT=1
+ATTEMPT=0
+while [ $ATTEMPT -lt $PS_RETRIES ]; do
+    ATTEMPT=$((ATTEMPT + 1))
+    osascript "$ASCPT_FILE" 2>> "$LOGFILE"
+    PS_RESULT=$?
+    if [ $PS_RESULT -eq 0 ]; then
+        break
+    fi
+    log "WARNING: osascript attempt $ATTEMPT/$PS_RETRIES failed (exit $PS_RESULT), retrying in 5s"
+    sleep 5
+done
+log "Photoshop exit code: $PS_RESULT (attempts: $ATTEMPT)"
 
 if [ -f "$OUTPUT_FILE" ]; then
     OUT_SIZE=$(stat -f%z "$OUTPUT_FILE" 2>/dev/null || echo "unknown")
     SIZE_MB=$((OUT_SIZE / 1048576))
     log "SUCCESS: ${SIZE_MB}MB: $OUTPUT_FILE"
     notify "Done! ${SIZE_MB}MB: ${FILENAME}_${ACTION_NAME}.jpg"
+    # 仅在输出确认生成后才删除原始文件，避免处理失败导致照片丢失
+    rm -f "$INPUT_FILE"
+    log "Deleted original: $INPUT_FILE"
 else
-    log "ERROR: Output not found"
-    notify "Error: Output file not created"
+    log "ERROR: Output not found — original file KEPT for manual retry: $INPUT_FILE"
+    notify "Error: Output not created (original kept)"
 fi
-
-# 删除原始 JPEG
-rm -f "$INPUT_FILE"
-log "Deleted original: $INPUT_FILE"
 
 # 删除临时 PSD
 PSD_FILE="$DIRNAME/${FILENAME}.psd"

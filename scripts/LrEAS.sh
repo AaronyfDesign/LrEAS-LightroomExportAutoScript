@@ -7,18 +7,21 @@
 #   执行任意滤镜/插件处理，另存为新文件并清理原文件。
 #
 # 工作流程：
-#   1. LR 导出 JPEG 后，将文件路径作为 $1 传给本脚本
-#   2. 脚本通过 AppleScript 调 Photoshop 执行 JSX
+#   1. LR 导出 JPEG 后调用本脚本：每批导出只调用一次，
+#      本批全部文件路径作为多个参数依次传入（$1 $2 $3 ...）
+#   2. 脚本遍历全部参数，逐张通过 AppleScript 调 Photoshop 执行 JSX
 #   3. JSX 在 PS 中：打开 JPEG → 回放 Action → 另存为 JPEG
 #   4. 仅在确认输出文件生成后，才删除原始 JPEG 和临时 PSD
 #
 # 批量导出串行化：
-#   LR 会为每张导出照片并发启动一个本脚本实例。
-#   通过 mkdir 原子锁保证同一时刻只有一个实例操作 Photoshop，
-#   其余实例在锁上排队（上限 LOCK_TIMEOUT 秒）。
-#   锁内写入持有者 PID；若持有者进程已死亡且锁龄超过
-#   STALE_GRACE 秒，或锁龄超过 STALE_SECONDS，判定为陈旧锁，
-#   立即强制清除，不会让整个批次卡死。
+#   实测（2026-11-02）：LR 对 3 张照片的批量导出只调用本脚本 1 次、
+#   传入 3 个路径，而不是每张照片各调一次。若只处理 $1，
+#   批量导出时就会出现“只有第一张应用了 Action”的现象。
+#   本脚本在锁内逐张处理全部参数；mkdir 原子锁用于防止
+#   多个导出批次并发操作 Photoshop。锁内写入持有者 PID；
+#   若持有者进程已死亡且锁龄超过 STALE_GRACE 秒，或锁龄
+#   超过 STALE_SECONDS，判定为陈旧锁，立即强制清除，
+#   不会让整个批次卡死。
 #
 # 滤镜调用方式：
 #   通过 app.doAction(ACTION_NAME, ACTION_SET) 回放预录的 PS Action
@@ -57,18 +60,20 @@ STALE_SECONDS=1800
 PS_RETRIES=3
 # ================================================
 
-INPUT_FILE="$1"
 LOCK_DIR="/tmp/lreas.lock"
 LOCK_PID_FILE="$LOCK_DIR/pid"
 
-# --- 日志：优先 ~/Desktop，失败则降级到 ~/Library/Logs ---
+# --- 日志：三级降级，确保任何启动环境下都能留痕 ---
+# LR 启动脚本时 $HOME 可能异常（如未设置），因此最后回退到 TMPDIR/tmp
 LOG_PRIMARY="$HOME/Desktop/lreas.log"
-LOG_FALLBACK="$HOME/Library/Logs/lreas.log"
+LOG_SECOND="$HOME/Library/Logs/lreas.log"
+LOG_FALLBACK="${TMPDIR:-/tmp}/lreas.log"
 
 if (echo "=== LrEAS session start ===" >> "$LOG_PRIMARY") 2>/dev/null; then
     LOGFILE="$LOG_PRIMARY"
+elif (mkdir -p "$HOME/Library/Logs" 2>/dev/null && echo "fallback" >> "$LOG_SECOND") 2>/dev/null; then
+    LOGFILE="$LOG_SECOND"
 else
-    mkdir -p "$HOME/Library/Logs" 2>/dev/null
     LOGFILE="$LOG_FALLBACK"
 fi
 
@@ -81,17 +86,12 @@ notify() {
 }
 
 log "=== Export Action called ==="
-log "Input: $INPUT_FILE"
+log "env: HOME=${HOME:-(unset)} PWD=$PWD PPID=$(ps -o comm= -p $PPID 2>/dev/null || echo unknown)"
+log "Args: $# file(s)"
 
-if [ -z "$INPUT_FILE" ]; then
+if [ $# -eq 0 ]; then
     log "ERROR: No input file provided"
     notify "Error: No input file"
-    exit 1
-fi
-
-if [ ! -f "$INPUT_FILE" ]; then
-    log "ERROR: File not found: $INPUT_FILE"
-    notify "Error: File not found"
     exit 1
 fi
 
@@ -148,6 +148,8 @@ done
 echo "$$" > "$LOCK_PID_FILE" 2>/dev/null
 log "Lock acquired (waited ${WAITED}s)"
 
+# --- 单张处理：生成 JSX → 调 PS → 校验输出 → 清理原图与临时 PSD ---
+process_one() {
 BASENAME=$(basename "$INPUT_FILE")
 FILENAME="${BASENAME%.*}"
 DIRNAME=$(dirname "$INPUT_FILE")
@@ -155,6 +157,12 @@ OUTPUT_FILE="$DIRNAME/${FILENAME}_${ACTION_NAME}.jpg"
 
 log "Output: $OUTPUT_FILE"
 notify "Processing: $BASENAME..."
+
+if [ ! -f "$INPUT_FILE" ]; then
+    log "ERROR: File not found: $INPUT_FILE"
+    notify "Error: File not found"
+    return 1
+fi
 
 JSX_FILE="/tmp/lreas_$$.jsx"
 cat > "$JSX_FILE" << JSXEND
@@ -269,4 +277,11 @@ if [ -f "$PSD_FILE" ]; then
 fi
 
 rm -f "$JSX_FILE" "$ASCPT_FILE"
+}
+
+# 逐张处理本批全部文件（LR 每批只调用一次本脚本，路径在 $1 $2 $3 ...）
+for INPUT_FILE in "$@"; do
+    process_one
+done
+
 log "=== Done ==="

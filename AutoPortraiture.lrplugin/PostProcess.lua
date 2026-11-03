@@ -190,8 +190,9 @@ function M.monitorAndReimport(tiffPaths, exportDir, originalPhotos)
         local psdPaths = waitForPSDFiles(tiffPaths)
 
         if #psdPaths == 0 then
-            LrDialogs.showMessage("AutoPortraiture", "No PSD files were produced by Photoshop. " ..
-                                "Check that Portraiture is installed and functioning.")
+            LrDialogs.message("No PSD files were produced by Photoshop. " ..
+                                "Check that Portraiture is installed and functioning.",
+                                "AutoPortraiture")
             return
         end
 

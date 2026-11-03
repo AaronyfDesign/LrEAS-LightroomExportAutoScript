@@ -270,9 +270,9 @@ local function executeRetouch(isBatch)
     local photos = getSelectedPhotos()
 
     if #photos == 0 then
-        LrDialogs.showMessage(
-            "AutoPortraiture",
-            "No photos selected. Please select one or more photos in Lightroom before running AutoPortraiture."
+        LrDialogs.message(
+            "No photos selected. Please select one or more photos in Lightroom before running AutoPortraiture.",
+            "AutoPortraiture"
         )
         return
     end
@@ -280,9 +280,9 @@ local function executeRetouch(isBatch)
     logger:info("Selected " .. #photos .. " photo(s)")
 
     if #photos > 1 and not isBatch then
-        LrDialogs.showMessage(
-            "AutoPortraiture",
-            "Multiple photos selected. Use 'Batch Retouch' for multiple photos, or select a single photo."
+        LrDialogs.message(
+            "Multiple photos selected. Use 'Batch Retouch' for multiple photos, or select a single photo.",
+            "AutoPortraiture"
         )
         return
     end
@@ -298,7 +298,7 @@ local function executeRetouch(isBatch)
     local okMkdir = pcall(function() return LrFileUtils.createDirectory(exportDir) end)
     if not okMkdir then
         logger:error("Failed to create export directory: " .. exportDir)
-        LrDialogs.showMessage("AutoPortraiture", "Failed to create temporary export directory.")
+        LrDialogs.message("Failed to create temporary export directory.", "AutoPortraiture")
         progress:done()
         return
     end
@@ -311,7 +311,7 @@ local function executeRetouch(isBatch)
 
     if #tiffPaths == 0 then
         logger:error("No TIFF files exported")
-        LrDialogs.showMessage("AutoPortraiture", "Failed to export photos as TIFF. Check the log for details.")
+        LrDialogs.message("Failed to export photos as TIFF. Check the log for details.", "AutoPortraiture")
         progress:done()
         return
     end
@@ -324,7 +324,7 @@ local function executeRetouch(isBatch)
     local wrapperPath = createWrapperScript(tiffPaths, preset)
 
     if not wrapperPath then
-        LrDialogs.showMessage("AutoPortraiture", "Failed to create Photoshop script wrapper.")
+        LrDialogs.message("Failed to create Photoshop script wrapper.", "AutoPortraiture")
         progress:done()
         return
     end
